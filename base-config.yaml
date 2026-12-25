@@ -1,0 +1,12 @@
+# Internal Matrix room ID, starting with !. Leave blank to pause polling.
+room_id: ""
+
+# Match any of these GamerPower platform names, ignoring case.
+# Use [] to include every platform in the PC game feed.
+platforms:
+  - Steam
+  - Epic Games Store
+  - GOG
+
+# How often to check for giveaways. Minimum 5 minutes.
+poll_interval_minutes: 30
