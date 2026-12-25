@@ -12,7 +12,6 @@ from mautrix.util.config import BaseProxyConfig, ConfigUpdateHelper
 
 
 FEED_URL = "https://www.gamerpower.com/api/giveaways"
-SOURCE_URL = "https://www.gamerpower.com/"
 upgrade_table = UpgradeTable()
 
 
@@ -65,8 +64,6 @@ def build_message(giveaway: dict) -> TextMessageEventContent:
             formatted.append(f'<a href="{escape(url, quote=True)}">Claim the game</a>')
             break
 
-    plain.append(f"Source: GamerPower ({SOURCE_URL})")
-    formatted.append(f'Source: <a href="{SOURCE_URL}">GamerPower</a>')
     return TextMessageEventContent(
         msgtype=MessageType.TEXT,
         body="\n".join(plain),
