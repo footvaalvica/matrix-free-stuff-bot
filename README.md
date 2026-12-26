@@ -32,6 +32,11 @@ Set `platforms: []` to follow all platforms in the PC game feed. Set
 polling is enabled. A failed send is retried on the next check if the giveaway
 is still active.
 
+Alerts link directly to Steam, Epic Games Store, or GOG when a store URL is
+available. For Epic, the plugin also checks the US storefront's active
+free-game promotions. Other offers keep the original claim link so you can
+redeem third-party keys.
+
 Giveaway data is provided by [GamerPower](https://www.gamerpower.com/).
 Its [API](https://www.gamerpower.com/api-read) needs no API key.
 For encrypted rooms, enable [encryption for the Maubot client](https://docs.mau.fi/maubot/usage/encryption.html).

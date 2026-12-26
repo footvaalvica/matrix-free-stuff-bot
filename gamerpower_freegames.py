@@ -1,10 +1,11 @@
 import asyncio
+import re
 from contextlib import suppress
 from html import escape
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 from uuid import NAMESPACE_URL, uuid5
 
-from aiohttp import ClientTimeout
+from aiohttp import ClientError, ClientTimeout
 from maubot import Plugin
 from mautrix.types import EventType, Format, MessageType, RoomID, TextMessageEventContent
 from mautrix.util.async_db import Connection, UpgradeTable
@@ -12,6 +13,14 @@ from mautrix.util.config import BaseProxyConfig, ConfigUpdateHelper
 
 
 FEED_URL = "https://www.gamerpower.com/api/giveaways"
+EPIC_PROMOTIONS_URL = "https://store-site-backend-static.ak.epicgames.com/freeGamesPromotions"
+GAMERPOWER_HOSTS = {"gamerpower.com", "www.gamerpower.com", "gamerpower.net", "www.gamerpower.net"}
+STOREFRONT_NAMES = {
+    "store.epicgames.com": "Epic Games Store",
+    "store.steampowered.com": "Steam",
+    "gog.com": "GOG",
+    "www.gog.com": "GOG",
+}
 upgrade_table = UpgradeTable()
 
 
@@ -35,7 +44,33 @@ class Config(BaseProxyConfig):
         helper.copy("poll_interval_minutes")
 
 
-def build_message(giveaway: dict) -> TextMessageEventContent:
+def web_url(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    if any(char.isspace() or ord(char) < 32 or char == "\\" for char in value):
+        return None
+    try:
+        parts = urlsplit(value)
+        if parts.scheme in {"http", "https"} and parts.hostname and parts.username is None:
+            return value
+    except ValueError:
+        pass
+    return None
+
+
+def storefront_name(url: str) -> str | None:
+    parts = urlsplit(url)
+    if parts.scheme == "https":
+        return STOREFRONT_NAMES.get(parts.netloc.lower())
+    return None
+
+
+def epic_title(title: str) -> str:
+    return re.sub(r"\s*\(epic games(?: store)?\) giveaway$", "", title.strip().casefold())
+
+
+def build_message(giveaway: dict, claim_url: str | None) -> TextMessageEventContent:
     title = giveaway["title"].strip()
     details = [
         ("Platforms", giveaway["platforms"]),
@@ -49,20 +84,11 @@ def build_message(giveaway: dict) -> TextMessageEventContent:
             plain.append(f"{label}: {value.strip()}")
             formatted.append(f"{label}: {escape(value.strip())}")
 
-    for key in ("open_giveaway_url", "open_giveaway", "gamerpower_url"):
-        url = giveaway.get(key)
-        if not isinstance(url, str):
-            continue
-        url = url.strip()
-        try:
-            parts = urlsplit(url)
-            valid = parts.scheme in {"https", "http"} and parts.hostname and not parts.username
-        except ValueError:
-            continue
-        if valid and not any(char.isspace() for char in url):
-            plain.append(f"Claim: {url}")
-            formatted.append(f'<a href="{escape(url, quote=True)}">Claim the game</a>')
-            break
+    if claim_url:
+        store = storefront_name(claim_url)
+        label = f"Claim on {store}" if store else "Claim the game"
+        plain.append(f"{label}: {claim_url}")
+        formatted.append(f'<a href="{escape(claim_url)}">{label}</a>')
 
     return TextMessageEventContent(
         msgtype=MessageType.TEXT,
@@ -125,6 +151,69 @@ class FreeGames(Plugin):
             except asyncio.TimeoutError:
                 pass
 
+    async def _epic_free_games(self) -> dict[str, str]:
+        try:
+            async with self.http.get(
+                EPIC_PROMOTIONS_URL,
+                params={"locale": "en-US", "country": "US", "allowCountries": "US"},
+                timeout=ClientTimeout(total=5),
+                allow_redirects=False,
+            ) as response:
+                data = await response.json() if response.status == 200 else {}
+            offers = data["data"]["Catalog"]["searchStore"]["elements"]
+            links = {}
+            for offer in offers:
+                promotions = offer.get("promotions") or {}
+                slug = offer.get("productSlug")
+                if (
+                    promotions.get("promotionalOffers")
+                    and offer["price"]["totalPrice"]["discountPrice"] == 0
+                    and isinstance(slug, str)
+                    and re.fullmatch(r"[a-z0-9][a-z0-9-]*", slug)
+                ):
+                    links[epic_title(offer["title"])] = f"https://store.epicgames.com/p/{slug}"
+            return links
+        except (ClientError, asyncio.TimeoutError, ValueError, KeyError, TypeError, AttributeError):
+            self.log.debug("Could not read Epic Games Store promotions", exc_info=True)
+            return {}
+
+    async def _claim_url(self, giveaway: dict, epic_links: dict[str, str]) -> str | None:
+        urls = [
+            url
+            for key in ("open_giveaway_url", "open_giveaway", "gamerpower_url")
+            if (url := web_url(giveaway.get(key)))
+        ]
+        for url in urls:
+            if storefront_name(url):
+                return url
+
+        if epic_url := epic_links.get(epic_title(giveaway["title"])):
+            return epic_url
+        if not urls:
+            return None
+
+        url = urls[0]
+        parts = urlsplit(url)
+        if (
+            parts.scheme != "https"
+            or parts.netloc.lower() not in GAMERPOWER_HOSTS
+            or not re.fullmatch(r"/open/[a-zA-Z0-9_-]+/?", parts.path)
+        ):
+            return url
+
+        # Inspect the public redirect without making requests to its destination.
+        try:
+            async with self.http.get(
+                url, allow_redirects=False, timeout=ClientTimeout(total=5)
+            ) as response:
+                if response.status in {301, 302, 303, 307, 308}:
+                    destination = web_url(urljoin(url, response.headers.get("Location", "")))
+                    if destination and storefront_name(destination):
+                        return destination
+        except (ClientError, asyncio.TimeoutError, ValueError):
+            self.log.debug("Could not resolve GamerPower claim link", exc_info=True)
+        return url
+
     async def _poll(self, room_id: RoomID, allowed_platforms: set[str]) -> None:
         async with self.http.get(
             FEED_URL,
@@ -141,6 +230,7 @@ class FreeGames(Plugin):
         if not isinstance(giveaways, list):
             raise ValueError("GamerPower did not return a list of giveaways")
 
+        epic_links = None
         for giveaway in giveaways:
             if self._settings_changed.is_set():
                 return
@@ -170,13 +260,23 @@ class FreeGames(Plugin):
             if self._settings_changed.is_set():
                 return
 
+            if "epic games store" in listed_platforms and epic_links is None:
+                epic_links = await self._epic_free_games()
+            matching_links = epic_links if "epic games store" in listed_platforms else None
+            claim_url = await self._claim_url(giveaway, matching_links or {})
+            if self._settings_changed.is_set():
+                return
+
             # Reuse the Matrix transaction ID if sending succeeded before a restart
             # but the database write did not.
             txn_id = uuid5(NAMESPACE_URL, f"{FEED_URL}/{self.id}/{room_id}/{giveaway_id}").hex
             try:
                 await asyncio.wait_for(
                     self.client.send_message_event(
-                        room_id, EventType.ROOM_MESSAGE, build_message(giveaway), txn_id=txn_id
+                        room_id,
+                        EventType.ROOM_MESSAGE,
+                        build_message(giveaway, claim_url),
+                        txn_id=txn_id,
                     ),
                     timeout=60,
                 )
