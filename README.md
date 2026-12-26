@@ -37,6 +37,10 @@ available. For Epic, the plugin also checks the US storefront's active
 free-game promotions. Other offers keep the original claim link so you can
 redeem third-party keys.
 
+New alerts include a short synopsis and genres when available. The plugin
+uses the store metadata from GOG or an exact Steam catalog match. It falls
+back to the GamerPower description when a store synopsis is unavailable.
+
 Giveaway data is provided by [GamerPower](https://www.gamerpower.com/).
 Its [API](https://www.gamerpower.com/api-read) needs no API key.
 For encrypted rooms, enable [encryption for the Maubot client](https://docs.mau.fi/maubot/usage/encryption.html).

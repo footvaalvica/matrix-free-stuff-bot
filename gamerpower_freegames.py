@@ -1,7 +1,7 @@
 import asyncio
 import re
 from contextlib import suppress
-from html import escape
+from html import escape, unescape
 from urllib.parse import urljoin, urlsplit
 from uuid import NAMESPACE_URL, uuid5
 
@@ -10,6 +10,8 @@ from maubot import Plugin
 from mautrix.types import EventType, Format, MessageType, RoomID, TextMessageEventContent
 from mautrix.util.async_db import Connection, UpgradeTable
 from mautrix.util.config import BaseProxyConfig, ConfigUpdateHelper
+
+from gamerpower_game_details import game_details
 
 
 FEED_URL = "https://www.gamerpower.com/api/giveaways"
@@ -70,7 +72,9 @@ def epic_title(title: str) -> str:
     return re.sub(r"\s*\(epic games(?: store)?\) giveaway$", "", title.strip().casefold())
 
 
-def build_message(giveaway: dict, claim_url: str | None) -> TextMessageEventContent:
+def build_message(
+    giveaway: dict, claim_url: str | None, synopsis: str | None, genres: list[str]
+) -> TextMessageEventContent:
     title = giveaway["title"].strip()
     details = [
         ("Platforms", giveaway["platforms"]),
@@ -79,6 +83,25 @@ def build_message(giveaway: dict, claim_url: str | None) -> TextMessageEventCont
     ]
     plain = [f"🎮 Free game: {title}"]
     formatted = [f"<strong>{escape(plain[0])}</strong>"]
+
+    if genres:
+        genre_line = "Genres: " + " · ".join(dict.fromkeys(genres[:5]))
+        plain.append(genre_line)
+        formatted.append(escape(genre_line))
+
+    for candidate in (synopsis, giveaway.get("description")):
+        if not isinstance(candidate, str):
+            continue
+        summary = " ".join(unescape(re.sub(r"<[^>]+>", " ", candidate)).split())
+        if not summary or summary.casefold() == "n/a":
+            continue
+        if len(summary) > 360:
+            shortened = summary[:359].rsplit(" ", 1)[0]
+            summary = (shortened or summary[:359]).rstrip(".,;:") + "…"
+        plain.extend(["", summary, ""])
+        formatted.extend(["", escape(summary), ""])
+        break
+
     for label, value in details:
         if isinstance(value, str) and value.strip() and value.strip().casefold() != "n/a":
             plain.append(f"{label}: {value.strip()}")
@@ -266,6 +289,9 @@ class FreeGames(Plugin):
             claim_url = await self._claim_url(giveaway, matching_links or {})
             if self._settings_changed.is_set():
                 return
+            synopsis, genres = await game_details(self.http, title, claim_url)
+            if self._settings_changed.is_set():
+                return
 
             # Reuse the Matrix transaction ID if sending succeeded before a restart
             # but the database write did not.
@@ -275,7 +301,7 @@ class FreeGames(Plugin):
                     self.client.send_message_event(
                         room_id,
                         EventType.ROOM_MESSAGE,
-                        build_message(giveaway, claim_url),
+                        build_message(giveaway, claim_url, synopsis, genres),
                         txn_id=txn_id,
                     ),
                     timeout=60,
