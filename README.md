@@ -37,9 +37,15 @@ available. For Epic, the plugin also checks the US storefront's active
 free-game promotions. Other offers keep the original claim link so you can
 redeem third-party keys.
 
+New alerts include a bundled link preview with a game thumbnail when available.
+Matrix clients that support bundled previews can show it without fetching the
+store page. Preview visibility follows the client's room settings.
+
 New alerts include a short synopsis and genres when available. The plugin
 uses the store metadata from GOG or an exact Steam catalog match. It falls
 back to the GamerPower description when a store synopsis is unavailable.
+Alerts also show a Metacritic score out of 100 when Steam lists one for the
+matching game. No API key is required.
 
 Giveaway data is provided by [GamerPower](https://www.gamerpower.com/).
 Its [API](https://www.gamerpower.com/api-read) needs no API key.

@@ -17,6 +17,8 @@ from gamerpower_game_details import game_details
 FEED_URL = "https://www.gamerpower.com/api/giveaways"
 EPIC_PROMOTIONS_URL = "https://store-site-backend-static.ak.epicgames.com/freeGamesPromotions"
 GAMERPOWER_HOSTS = {"gamerpower.com", "www.gamerpower.com", "gamerpower.net", "www.gamerpower.net"}
+MAX_PREVIEW_IMAGE_BYTES = 512 * 1024
+PREVIEW_IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp"}
 STOREFRONT_NAMES = {
     "store.epicgames.com": "Epic Games Store",
     "store.steampowered.com": "Steam",
@@ -73,7 +75,13 @@ def epic_title(title: str) -> str:
 
 
 def build_message(
-    giveaway: dict, claim_url: str | None, synopsis: str | None, genres: list[str]
+    giveaway: dict,
+    claim_url: str | None,
+    synopsis: str | None,
+    genres: list[str],
+    *,
+    metascore: int | None = None,
+    preview_image: dict | None = None,
 ) -> TextMessageEventContent:
     title = giveaway["title"].strip()
     details = [
@@ -89,6 +97,12 @@ def build_message(
         plain.append(genre_line)
         formatted.append(escape(genre_line))
 
+    if metascore is not None:
+        score_line = f"Metacritic: {metascore}/100"
+        plain.append(score_line)
+        formatted.append(score_line)
+
+    preview_description = None
     for candidate in (synopsis, giveaway.get("description")):
         if not isinstance(candidate, str):
             continue
@@ -100,6 +114,7 @@ def build_message(
             summary = (shortened or summary[:359]).rstrip(".,;:") + "…"
         plain.extend(["", summary, ""])
         formatted.extend(["", escape(summary), ""])
+        preview_description = summary
         break
 
     for label, value in details:
@@ -113,12 +128,26 @@ def build_message(
         plain.append(f"{label}: {claim_url}")
         formatted.append(f'<a href="{escape(claim_url)}">{label}</a>')
 
-    return TextMessageEventContent(
+    content = TextMessageEventContent(
         msgtype=MessageType.TEXT,
         body="\n".join(plain),
         format=Format.HTML,
         formatted_body="<br>".join(formatted),
     )
+    if claim_url:
+        preview = {"og:title": title, "og:url": claim_url}
+        if preview_description:
+            preview["og:description"] = preview_description
+        if preview_image:
+            preview.update(preview_image)
+        content["m.url_previews"] = [{"matrix:matched_url": claim_url, **preview}]
+
+        # Older Element releases and Beeper read the original MSC4095 keys.
+        legacy_preview = {"matched_url": claim_url, **preview}
+        if "matrix:image:encrypted" in legacy_preview:
+            legacy_preview["beeper:image:encryption"] = legacy_preview.pop("matrix:image:encrypted")
+        content["com.beeper.linkpreviews"] = [legacy_preview]
+    return content
 
 
 class FreeGames(Plugin):
@@ -237,6 +266,46 @@ class FreeGames(Plugin):
             self.log.debug("Could not resolve GamerPower claim link", exc_info=True)
         return url
 
+    async def _preview_image(self, room_id: RoomID, giveaway: dict) -> dict | None:
+        url = web_url(giveaway.get("thumbnail"))
+        if not url:
+            return None
+        parts = urlsplit(url)
+        if (
+            parts.scheme != "https"
+            or parts.netloc.lower() != "www.gamerpower.com"
+            or not re.fullmatch(r"/offers/[a-zA-Z0-9]+/[a-zA-Z0-9_.-]+", parts.path)
+        ):
+            return None
+
+        async with self.http.get(
+            url, allow_redirects=False, timeout=ClientTimeout(total=5)
+        ) as response:
+            mime_type = response.content_type
+            if response.status != 200 or mime_type not in PREVIEW_IMAGE_TYPES:
+                return None
+            try:
+                await response.content.readexactly(MAX_PREVIEW_IMAGE_BYTES + 1)
+                return None
+            except asyncio.IncompleteReadError as error:
+                image = error.partial
+        if not image:
+            return None
+
+        metadata = {"og:image:type": mime_type, "matrix:image:size": len(image)}
+        if await self.client.state_store.is_encrypted(room_id) is False:
+            metadata["og:image"] = await self.client.upload_media(image, mime_type=mime_type)
+        else:
+            # Unknown room state uses the encrypted path as well.
+            from mautrix.crypto.attachments import encrypt_attachment
+
+            ciphertext, encrypted_file = encrypt_attachment(image)
+            encrypted_file.url = await self.client.upload_media(
+                ciphertext, mime_type="application/octet-stream"
+            )
+            metadata["matrix:image:encrypted"] = encrypted_file.serialize()
+        return metadata
+
     async def _poll(self, room_id: RoomID, allowed_platforms: set[str]) -> None:
         async with self.http.get(
             FEED_URL,
@@ -289,7 +358,19 @@ class FreeGames(Plugin):
             claim_url = await self._claim_url(giveaway, matching_links or {})
             if self._settings_changed.is_set():
                 return
-            synopsis, genres = await game_details(self.http, title, claim_url)
+            synopsis, genres, metascore = await game_details(self.http, title, claim_url)
+            if self._settings_changed.is_set():
+                return
+            preview_image = None
+            if claim_url:
+                try:
+                    preview_image = await asyncio.wait_for(
+                        self._preview_image(room_id, giveaway), timeout=10
+                    )
+                except Exception:
+                    self.log.debug(
+                        "Could not attach giveaway thumbnail for %s", giveaway_id, exc_info=True
+                    )
             if self._settings_changed.is_set():
                 return
 
@@ -301,7 +382,14 @@ class FreeGames(Plugin):
                     self.client.send_message_event(
                         room_id,
                         EventType.ROOM_MESSAGE,
-                        build_message(giveaway, claim_url, synopsis, genres),
+                        build_message(
+                            giveaway,
+                            claim_url,
+                            synopsis,
+                            genres,
+                            metascore=metascore,
+                            preview_image=preview_image,
+                        ),
                         txn_id=txn_id,
                     ),
                     timeout=60,

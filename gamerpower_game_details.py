@@ -1,6 +1,7 @@
 import asyncio
 import re
 from html.parser import HTMLParser
+from typing import NamedTuple
 from urllib.parse import urlsplit
 
 from aiohttp import ClientError, ClientSession, ClientTimeout
@@ -8,6 +9,12 @@ from aiohttp import ClientError, ClientSession, ClientTimeout
 
 STEAM_STORE = "https://store.steampowered.com"
 METADATA_TIMEOUT = ClientTimeout(total=5)
+
+
+class GameDetails(NamedTuple):
+    synopsis: str | None
+    genres: list[str]
+    metascore: int | None = None
 
 
 class GOGGenres(HTMLParser):
@@ -58,7 +65,7 @@ async def steam_json(http: ClientSession, path: str, params: dict) -> dict:
 
 async def steam_details(
     http: ClientSession, title: str, app_id: str | None
-) -> tuple[str | None, list[str]]:
+) -> GameDetails:
     if app_id is None:
         results = await steam_json(
             http, "storesearch", {"term": title, "l": "english", "cc": "US"}
@@ -69,24 +76,27 @@ async def steam_details(
             if item.get("type") == "app" and item["name"].strip().casefold() == title.casefold()
         }
         if len(matches) != 1:
-            return None, []
+            return GameDetails(None, [])
         app_id = matches.pop()
 
     results = await steam_json(http, "appdetails", {"appids": app_id, "l": "english"})
     game = results.get(app_id, {}).get("data", {})
     if game.get("type") != "game" or game["name"].strip().casefold() != title.casefold():
-        return None, []
+        return GameDetails(None, [])
     genres = [
         genre["description"]
         for genre in game.get("genres") or []
         if isinstance(genre.get("description"), str) and genre["description"].strip()
     ]
-    return game.get("short_description"), genres
+    metacritic = game.get("metacritic")
+    score = metacritic.get("score") if isinstance(metacritic, dict) else None
+    metascore = score if type(score) is int and 0 <= score <= 100 else None
+    return GameDetails(game.get("short_description"), genres, metascore)
 
 
 async def game_details(
     http: ClientSession, title: str, claim_url: str | None
-) -> tuple[str | None, list[str]]:
+) -> GameDetails:
     title = re.sub(
         r"\s+(?:\((?:Epic Games(?: Store)?|Steam|GOG)\)\s+)?(?:Key\s+)?Giveaway$",
         "",
@@ -94,12 +104,11 @@ async def game_details(
         flags=re.IGNORECASE,
     )
     parts = urlsplit(claim_url or "")
+    gog_game_genres = []
     if parts.scheme == "https" and parts.netloc.lower() in {"gog.com", "www.gog.com"}:
         if re.fullmatch(r"/(?:[a-z]{2}(?:-[a-z]{2})?/)?game/[a-z0-9_-]+/?", parts.path):
             try:
-                genres = await gog_genres(http, f"https://www.gog.com{parts.path}")
-                if genres:
-                    return None, genres
+                gog_game_genres = await gog_genres(http, f"https://www.gog.com{parts.path}")
             except (ClientError, asyncio.TimeoutError, ValueError):
                 pass
 
@@ -108,6 +117,9 @@ async def game_details(
         if match := re.match(r"/app/([0-9]+)(?:/|$)", parts.path):
             app_id = match[1]
     try:
-        return await steam_details(http, title, app_id)
+        details = await steam_details(http, title, app_id)
     except (ClientError, asyncio.TimeoutError, ValueError, KeyError, TypeError, AttributeError):
-        return None, []
+        details = GameDetails(None, [])
+    if gog_game_genres:
+        return GameDetails(None, gog_game_genres, details.metascore)
+    return details
